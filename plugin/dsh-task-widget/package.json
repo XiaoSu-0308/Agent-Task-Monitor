@@ -1,0 +1,35 @@
+{
+  "name": "@local/dsh-task-widget",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "description": "Desktop task widget: an always-on-top card at the screen top-right listing live conversations, optionally jumping to the finished conversation.",
+  "exports": {
+    ".": "./host.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "host.js",
+    "client.js",
+    "index.js",
+    "widget.ps1",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-api-job-controller",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ],
+      "platform": "web"
+    }
+  }
+}

@@ -21,7 +21,7 @@ param(
 )
 
 $ProjectDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-$Config = @{ corner = 'top-right'; margin = 18; width = 344; maxRows = 5; theme = 'auto'; position = $null }
+$Config = @{ corner = 'top-right'; margin = 18; width = 376; maxRows = 5; theme = 'auto'; autoJump = $true; position = $null }
 # One config per user, shared by every copy of this script (the project copy
 # launched by the desktop shortcut and the copy bundled with the DSH plugin).
 # The old per-directory lookup meant a drag saved the position into a file the
@@ -35,7 +35,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 if (Test-Path -LiteralPath $ConfigPath) {
   try {
     $raw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    foreach ($key in @('corner', 'margin', 'width', 'maxRows', 'theme', 'position')) {
+    foreach ($key in @('corner', 'margin', 'width', 'maxRows', 'theme', 'autoJump', 'position')) {
       if ($raw.PSObject.Properties.Name -contains $key -and $raw.$key -ne $null) { $Config[$key] = $raw.$key }
     }
   } catch { }
@@ -93,6 +93,7 @@ namespace DshTaskWidget {
     delegate bool EnumProc(IntPtr h, IntPtr lp);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
@@ -107,41 +108,87 @@ namespace DshTaskWidget {
     }
 
     private static IntPtr target = IntPtr.Zero;
+    private static IntPtr hiddenTitled = IntPtr.Zero;
+    private static IntPtr hiddenAny = IntPtr.Zero;
+    private static IntPtr cached = IntPtr.Zero;
+    private static uint cachedPid = 0;
     private static string wanted = "";
 
     public static bool Activate(string processNamePart) {
       wanted = processNamePart;
       target = IntPtr.Zero;
-      EnumWindows(new EnumProc(onWindow), IntPtr.Zero);
-      if (target == IntPtr.Zero) return false;
-      if (IsIconic(target)) ShowWindow(target, 9);
-      ShowWindow(target, 5);
+      hiddenTitled = IntPtr.Zero;
+      hiddenAny = IntPtr.Zero;
+      // A window found once survives "show desktop"; GetWindowText can also time
+      // out while the shell animates, so never trust a single enumeration.
+      if (cached != IntPtr.Zero && IsWindow(cached)) {
+        uint cp;
+        GetWindowThreadProcessId(cached, out cp);
+        if (cp != 0 && cp == cachedPid) target = cached;
+      }
+      if (target == IntPtr.Zero) {
+        EnumWindows(new EnumProc(onWindow), IntPtr.Zero);
+        if (target == IntPtr.Zero) target = hiddenTitled;
+        if (target == IntPtr.Zero) target = hiddenAny;
+      }
+      if (target == IntPtr.Zero) {
+        cached = IntPtr.Zero;
+        return false;
+      }
+      cached = target;
+      uint tp;
+      GetWindowThreadProcessId(target, out tp);
+      cachedPid = tp;
+      ShowWindow(target, 9); // SW_RESTORE: un-minimizes and shows
+      ShowWindow(target, 5); // SW_SHOW
       if (SetForegroundWindow(target)) return true;
-      // Foreground lock workaround: temporarily attach to the current foreground thread.
-      uint fgPid;
+      // Foreground lock workaround: attach to the thread that owns the foreground
+      // window, retry once, then detach.
+      uint fgPid = 0;
       IntPtr fg = GetForegroundWindow();
-      GetWindowThreadProcessId(fg, out fgPid);
-      uint fgThread = GetWindowThreadProcessId(fg, out fgPid);
+      uint fgThread = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out fgPid);
       uint me = GetCurrentThreadId();
-      AttachThreadInput(me, fgThread, true);
-      bool ok = SetForegroundWindow(target);
-      AttachThreadInput(me, fgThread, false);
+      bool ok = false;
+      if (fgThread != 0 && fgThread != me) {
+        AttachThreadInput(me, fgThread, true);
+        ok = SetForegroundWindow(target);
+        AttachThreadInput(me, fgThread, false);
+      } else {
+        ok = SetForegroundWindow(target);
+      }
       return ok;
     }
 
+    public static bool IsForeground(string processNamePart) {
+      IntPtr h = GetForegroundWindow();
+      if (h == IntPtr.Zero) return false;
+      uint pid;
+      GetWindowThreadProcessId(h, out pid);
+      if (pid == 0) return false;
+      try {
+        Process p = Process.GetProcessById((int)pid);
+        return p != null && p.ProcessName.IndexOf(processNamePart, StringComparison.OrdinalIgnoreCase) >= 0;
+      } catch { return false; }
+    }
+
     private static bool onWindow(IntPtr h, IntPtr lp) {
-      if (!IsWindowVisible(h)) return true;
-      var sb = new StringBuilder(256);
-      if (GetWindowTextW(h, sb, 256) <= 0) return true;
       uint pid;
       GetWindowThreadProcessId(h, out pid);
       Process p = null;
       try { p = Process.GetProcessById((int)pid); } catch { return true; }
       if (p == null) return true;
-      if (p.ProcessName.IndexOf(wanted, StringComparison.OrdinalIgnoreCase) >= 0) {
-        target = h;
-        return false;
+      if (p.ProcessName.IndexOf(wanted, StringComparison.OrdinalIgnoreCase) < 0) return true;
+      bool visible = IsWindowVisible(h);
+      var sb = new StringBuilder(256);
+      int len = GetWindowTextW(h, sb, 256);
+      if (len <= 0) {
+        // Title lookups can time out while the shell animates; remember the
+        // handle anyway so show-desktop recovery still has something to show.
+        if (!visible && hiddenAny == IntPtr.Zero) hiddenAny = h;
+        return true;
       }
+      if (visible) { target = h; return false; }
+      if (hiddenTitled == IntPtr.Zero) hiddenTitled = h;
       return true;
     }
   }
@@ -213,6 +260,7 @@ $script:Expanded = $false
 $script:LastGoodRows = @()
 $script:LastGoodAt = [DateTime]::MinValue
 $script:KnownIds = @{}
+$script:PrevStatus = @{}
 $script:Dark = $false
 $script:LastThemeCheck = [DateTime]::MinValue
 
@@ -316,6 +364,24 @@ function Test-SystemDark {
   } catch { return $false }
 }
 
+$jumpOnBrush = New-MutableBrush '#4F84FF'
+$jumpOffBrush = New-MutableBrush '#8A8F98'
+
+function Update-JumpPill {
+  if ($null -eq $script:JumpPill) { return }
+  $on = ($Config.autoJump -ne $false)
+  if ($on) {
+    $script:JumpDot.Fill = $jumpOnBrush
+    $script:JumpLabel.Text = '完成跳转'
+    $script:JumpLabel.Foreground = $jumpOnBrush
+    $script:JumpPill.BorderBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromArgb(130, 79, 132, 255))
+  } else {
+    $script:JumpDot.Fill = $jumpOffBrush
+    $script:JumpLabel.Text = '跳转已关'
+    $script:JumpLabel.Foreground = $mutedBrush
+    $script:JumpPill.BorderBrush = $dividerBrush
+  }
+}
 function Resolve-Theme {
   $setting = [string]$Config.theme
   if ($setting -eq 'dark') { return $true }
@@ -495,19 +561,74 @@ $titleBlock.FontSize = 13.5
 $titleBlock.FontWeight = [System.Windows.FontWeights]::SemiBold
 $titleBlock.Foreground = $titleBrush
 $titleBlock.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-[System.Windows.Controls.Grid]::SetColumn($titleBlock, 0)
-$header.Children.Add($titleBlock) | Out-Null
 
 $summaryLabel = New-Object System.Windows.Controls.TextBlock
 $summaryLabel.Text = ''
 $summaryLabel.FontFamily = $cardFont
-$summaryLabel.FontSize = 11.5
+$summaryLabel.FontSize = 11
 $summaryLabel.Foreground = $mutedBrush
-$summaryLabel.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
+$summaryLabel.Margin = New-Object System.Windows.Thickness 0, 2, 0, 0
 $summaryLabel.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-[System.Windows.Controls.Grid]::SetColumn($summaryLabel, 1)
-$header.Children.Add($summaryLabel) | Out-Null
+
+# Title on top, count underneath — keeps the header from crowding.
+$titleStack = New-Object System.Windows.Controls.StackPanel
+$titleStack.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+[void]$titleStack.Children.Add($titleBlock)
+[void]$titleStack.Children.Add($summaryLabel)
+[System.Windows.Controls.Grid]::SetColumn($titleStack, 0)
+$header.Children.Add($titleStack) | Out-Null
+
+# Auto-jump switch, on the card itself — right where the eye lands.
+$jumpPill = New-Object System.Windows.Controls.Border
+$jumpPill.CornerRadius = New-Object System.Windows.CornerRadius 9
+$jumpPill.BorderThickness = New-Object System.Windows.Thickness 1
+$jumpPill.Height = 19
+$jumpPill.Padding = New-Object System.Windows.Thickness 7, 0, 8, 0
+$jumpPill.Margin = New-Object System.Windows.Thickness 0, 0, 0, 0
+$jumpPill.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$jumpPill.Cursor = [System.Windows.Input.Cursors]::Hand
+$jumpPill.ToolTip = '任务完成时自动跳回 DSH 并切到该会话（点击开关）'
+
+$jumpInner = New-Object System.Windows.Controls.StackPanel
+$jumpInner.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+$jumpInner.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$jumpDot = New-Object System.Windows.Shapes.Ellipse
+$jumpDot.Width = 6
+$jumpDot.Height = 6
+$jumpDot.Margin = New-Object System.Windows.Thickness 0, 0, 5, 0
+$jumpDot.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$jumpLabel = New-Object System.Windows.Controls.TextBlock
+$jumpLabel.FontFamily = $cardFont
+$jumpLabel.FontSize = 11
+$jumpLabel.Text = '完成跳转'
+$jumpLabel.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+[void]$jumpInner.Children.Add($jumpDot)
+[void]$jumpInner.Children.Add($jumpLabel)
+$jumpPill.Child = $jumpInner
+$script:JumpPill = $jumpPill
+$script:JumpDot = $jumpDot
+$script:JumpLabel = $jumpLabel
+$jumpPill.Add_MouseLeftButtonDown({ $_.Handled = $true })
+$jumpPill.Add_MouseLeftButtonUp({
+  try {
+    $Config.autoJump = -not ($Config.autoJump -ne $false)
+    Save-Config
+    Update-JumpPill
+    Reset-Signature
+    Write-Log ('autoJump -> ' + [string]$Config.autoJump)
+    $_.Handled = $true
+  } catch { }
+})
+
+$headerRight = New-Object System.Windows.Controls.StackPanel
+$headerRight.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+$headerRight.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
+$headerRight.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+[void]$headerRight.Children.Add($jumpPill)
+[System.Windows.Controls.Grid]::SetColumn($headerRight, 1)
+$header.Children.Add($headerRight) | Out-Null
 $root.Children.Add($header) | Out-Null
+Update-JumpPill
 
 $dividerLine = New-Object System.Windows.Controls.Border
 $dividerLine.Height = 1
@@ -541,7 +662,7 @@ function New-Row($job) {
   $row.UseLayoutRounding = $true
   $row.Background = [System.Windows.Media.Brushes]::Transparent
 
-  foreach ($width in @('16', '*', '60', '64')) {
+  foreach ($width in @('16', '*', '58', '58')) {
     $col = New-Object System.Windows.Controls.ColumnDefinition
     switch ($width) {
       'Auto' { $col.Width = [System.Windows.GridLength]::Auto }
@@ -638,20 +759,26 @@ function Add-FadeIn($element) {
   $element.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $anim)
 }
 
-function Save-Position([double]$left, [double]$top) {
+function Save-Config {
   try {
     $data = @{}
     if (Test-Path -LiteralPath $ConfigPath) {
       $existing = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
       foreach ($prop in $existing.PSObject.Properties) { $data[$prop.Name] = $prop.Value }
     }
-    $data['position'] = @{ left = [Math]::Round($left, 1); top = [Math]::Round($top, 1) }
+    foreach ($key in $Config.Keys) { $data[$key] = $Config[$key] }
     $json = $data | ConvertTo-Json -Depth 6
     $tmp = $ConfigPath + '.tmp'
     [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
     if (Test-Path -LiteralPath $ConfigPath) { Remove-Item -LiteralPath $ConfigPath -Force }
     Move-Item -LiteralPath $tmp -Destination $ConfigPath -Force
+  } catch { }
+}
+
+function Save-Position([double]$left, [double]$top) {
+  try {
     $Config.position = @{ left = [Math]::Round($left, 1); top = [Math]::Round($top, 1) }
+    Save-Config
     Write-Log ('position saved {0},{1}' -f [Math]::Round($left, 1), [Math]::Round($top, 1))
   } catch { Write-Log ('position save failed: ' + $_.Exception.Message) }
 }
@@ -772,6 +899,43 @@ function Place-Window {
   $window.Top = [Math]::Round($top)
   Write-Log ('place source={0} work={1} dpiScale={2} w={3} h={4} -> {5},{6}' -f $source, $wa, $scale, $w, $h, $window.Left, $window.Top)
 }
+function Test-DshForeground {
+  try { return [DshTaskWidget.Win]::IsForeground('DeepSeek') } catch { return $false }
+}
+
+# A row that was running last tick and is not running now has just settled.
+# While the user is elsewhere, pull DSH back to the front so they see it.
+function Invoke-AutoJump {
+  param($Rows)
+  $settled = $false
+  $live = New-Object 'System.Collections.Generic.HashSet[string]'
+  foreach ($row in $Rows) {
+    $id = [string]$row.id
+    $status = [string]$row.status
+    [void]$live.Add($id)
+    if ($script:PrevStatus.ContainsKey($id)) {
+      $prev = [string]$script:PrevStatus[$id]
+      if ($prev -in @('running', 'stopping') -and $status -in @('completed', 'failed')) { $settled = $true }
+    }
+    $script:PrevStatus[$id] = $status
+  }
+  foreach ($key in @($script:PrevStatus.Keys)) {
+    if (-not $live.Contains([string]$key)) { [void]$script:PrevStatus.Remove($key) }
+  }
+  if (-not $settled) { return }
+  if ($script:DragActive) { Write-Log 'autoJump skipped: dragging'; return }
+  if ($Config.autoJump -eq $false) { Write-Log 'autoJump skipped: pill is off'; return }
+  if (Test-DshForeground) { Write-Log 'autoJump skipped: dsh already in front'; return }
+  # Foreground locks and shell animations make a single attempt unreliable; retry briefly.
+  for ($attempt = 1; $attempt -le 3; $attempt++) {
+    $ok = $false
+    try { $ok = [DshTaskWidget.Win]::Activate('DeepSeek') } catch { $ok = $false }
+    if ($ok -and (Test-DshForeground)) { Write-Log 'autoJump raised dsh window'; return }
+    if ($attempt -lt 3) { Start-Sleep -Milliseconds 350 }
+  }
+  Write-Log 'autoJump failed: dsh window not found'
+}
+
 function Update-Widget {
   if ($script:Closed) { return }
 
@@ -819,6 +983,7 @@ function Update-Widget {
   }
 
   $script:EmptySince = [DateTime]::UtcNow
+  Invoke-AutoJump -Rows $rows
   $now = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
   $display = Get-DisplayRows $rows
 

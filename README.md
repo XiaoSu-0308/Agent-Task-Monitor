@@ -30,6 +30,7 @@ Agent Task Monitor 是 Windows 上的一块小卡片，固定在桌面右上角�
 - **深色适配**：跟随 Windows 明暗主题，也可强制 light / dark
 - **单实例**：全局互斥体，重复双击不会叠出多张卡片
 - **可拖动**：拖到任意位置，松手后记住坐标（写入用户配置）
+- **完成即跳转**：任务结束时，如果你不在 DSH 里，桌面窗口会自动弹到前台并切到刚完成的那个会话；卡片上有「完成跳转」开关，可随时关掉
 
 ## 环境要求
 
@@ -105,10 +106,11 @@ Set-Content "$env:LOCALAPPDATA\DshTaskWidget\state.json" $state -Encoding UTF8
 {
   "corner": "top-right",
   "margin": 18,
-  "width": 344,
+  "width": 376,
   "maxRows": 5,
   "theme": "auto",
-  "position": { "left": 1122.4, "top": 44 }
+  "autoJump": true,
+  "position": { "left": 1142.4, "top": 18.4 }
 }
 ```
 
@@ -116,9 +118,10 @@ Set-Content "$env:LOCALAPPDATA\DshTaskWidget\state.json" $state -Encoding UTF8
 | --- | --- |
 | `corner` | 停靠角：`top-right` / `top-left` / `bottom-right` / `bottom-left` |
 | `margin` | 距屏幕边缘的像素数 |
-| `width` | 卡片宽度（最小 300） |
+| `width` | 卡片宽度（最小 300，默认 376） |
 | `maxRows` | 最多显示几行，其余折叠为 `还有 N 个任务…` |
 | `theme` | `auto`（跟随 Windows）/ `light` / `dark` |
+| `autoJump` | 任务完成时是否自动跳转（默认 `true`，卡片上的开关直接改它） |
 | `position` | 拖动后自动写入；设为 `null` 则恢复按 `corner` 停靠 |
 
 改完保存后重新启动卡片生效。
@@ -129,7 +132,8 @@ Set-Content "$env:LOCALAPPDATA\DshTaskWidget\state.json" $state -Encoding UTF8
 | --- | --- |
 | 拖动卡片 | 移动位置，松手后记住坐标 |
 | 点击 `还有 N 个任务…` | 展开全部任务；展开后点「收起」还原 |
-| 双击某一行 | 把 DSH 主窗口切到前台（仅 DSH 模式下有意义） |
+| 点击右上「● 完成跳转」 | 开关自动跳转（蓝点=开，灰点=关），写回 `config.json` |
+| 双击某一行 | 把 DSH 主窗口切到前台并切到该行会话（仅 DSH 模式下有意义） |
 | 左键单击托盘图标 | 显示 / 隐藏卡片 |
 | 右键托盘图标 | 菜单：`显示 / 隐藏卡片`、`退出小组件` |
 
@@ -142,15 +146,24 @@ Set-Content "$env:LOCALAPPDATA\DshTaskWidget\state.json" $state -Encoding UTF8
 DSH 侧是一个插件 bundle（`dsh-task-widget`），它订阅会话任务状态并每秒写入
 `state.json`，同时负责崩溃后重新拉起卡片；卡片关闭后若数据源仍在，也会自动重现。
 
-插件目录结构：
+**完成跳转**分两半配合：
+
+- 客户端（`client.js`）订阅 DSH 的会话状态，某个会话的主任务从「执行中」变为
+  「已完成 / 失败」时，记下这个会话并调用 DSH 的工作区服务切过去；
+- 卡片（`widget.ps1`）发现 `state.json` 里同一任务从 `running` 变 `completed`，
+  负责把 DSH 窗口弹到前台（对隐藏窗口会先 `ShowWindow` 再重试，避免前台锁）。
+- 你正停留在 DSH 里时不跳转，避免把正在看的对话切走；多任务同时完成只跳最早完成的那个。
+
+插件目录（仓库内位于 `plugin/dsh-task-widget/`，安装时链接进 DSH profile）：
 
 ```
 dsh-task-widget/
-├── package.json        # 声明 dsh.client / cordis.patch.yml
+├── package.json        # 声明 dsh.client / cordis.patch.yml / exports
 ├── cordis.patch.yml    # 插入插件到 profile
-├── host.js             # 宿主侧：聚合任务、写 state.json、拉起卡片
-├── client.js           # 客户端（可选，HUD 用）
-└── widget.ps1          # 卡片脚本副本（与 app\widget.ps1 同步）
+├── host.js             # 宿主侧：聚合会话任务、写 state.json、拉起卡片
+├── client.js           # 客户端：监听会话完成 → 切会话
+├── widget.ps1          # 卡片脚本副本（与 app\widget.ps1 同步）
+└── icon.svg            # 插件图标
 ```
 
 ## 仓库结构
@@ -166,6 +179,7 @@ dsh-task-widget/
 | `stop.cmd` | 关闭卡片并暂停自动拉起 |
 | `app.ico` / `icon-256.png` | 应用图标 / 图标预览 |
 | `preview.png` | 卡片效果图 |
+| `plugin/dsh-task-widget/` | DSH 插件（宿主 + 客户端），完成跳转与自动拉起靠它 |
 
 ## 开发与自检
 
@@ -196,6 +210,19 @@ powershell -STA -ExecutionPolicy Bypass -File app\widget.ps1 ^
 - 仅 Windows（WPF 实现）
 - 卡片宽度固定、不随内容自适应
 - 双击行切换前台依赖 DSH 进程名匹配，其他数据源下不起作用
+- **完成跳转**依赖 DSH Web 端处于打开状态（客户端插件跑在页面里）；窗口升降受系统前台锁影响，最长可能延迟约 2 秒
+
+## 更新记录
+
+- **v1.3.0**
+  - 新增「完成跳转」：任务结束且你不在 DSH 时，自动弹窗并切到该会话；卡片上可开关
+  - 卡片抬到前台改为带重试的实现，隐藏窗口也能拉起
+  - 头部重排：标题单独一行、计数缩为副标题，卡片加宽到 376，长任务名不再截断
+  - 仓库加入 `plugin/dsh-task-widget/`，插件与卡片一起分发
+- **v1.2.0**
+  - 托盘图标与控制菜单（显示/隐藏/退出），不再占任务栏、不进 Alt+Tab
+  - 拖动不抖动、计时实时刷新、超过 5 行折叠、双击行激活 DSH
+  - 深色主题跟随、位置记忆、单实例互斥、日志去重
 
 ## 致谢
 

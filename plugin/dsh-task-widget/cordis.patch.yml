@@ -1,0 +1,3 @@
+- insert:
+    - id: task-widget
+      name: '@local/dsh-task-widget'
