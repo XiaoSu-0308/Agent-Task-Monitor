@@ -261,6 +261,8 @@ $script:LastGoodRows = @()
 $script:LastGoodAt = [DateTime]::MinValue
 $script:KnownIds = @{}
 $script:PrevStatus = @{}
+$script:Dismissed = $false
+$script:DismissedIds = @()
 $script:Dark = $false
 $script:LastThemeCheck = [DateTime]::MinValue
 
@@ -460,6 +462,7 @@ function Toggle-Card {
   if ($window.IsVisible) {
     Hide-Widget
   } else {
+    $script:Dismissed = $false
     Show-Widget
     $script:NeedLayout = $true
     Update-Widget
@@ -620,11 +623,59 @@ $jumpPill.Add_MouseLeftButtonUp({
   } catch { }
 })
 
+# × : tuck the card away until the next task shows up (tray icon stays).
+$closeBtn = New-Object System.Windows.Controls.Border
+$closeBtn.Width = 20
+$closeBtn.Height = 20
+$closeBtn.CornerRadius = New-Object System.Windows.CornerRadius 5
+$closeBtn.BorderThickness = New-Object System.Windows.Thickness 1
+$closeBtn.BorderBrush = [System.Windows.Media.Brushes]::Transparent
+$closeBtn.Background = [System.Windows.Media.Brushes]::Transparent
+$closeBtn.Margin = New-Object System.Windows.Thickness 7, 0, 0, 0
+$closeBtn.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$closeBtn.Cursor = [System.Windows.Input.Cursors]::Hand
+$closeBtn.ToolTip = '先收起来：下次有任务出现会自己回来，点托盘图标也能打开'
+$closeGlyph = New-Object System.Windows.Controls.TextBlock
+$closeGlyph.Text = '✕'
+$closeGlyph.FontFamily = $cardFont
+$closeGlyph.FontSize = 12
+$closeGlyph.Foreground = $mutedBrush
+$closeGlyph.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+$closeGlyph.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$closeBtn.Child = $closeGlyph
+$script:CloseBtn = $closeBtn
+$script:CloseGlyph = $closeGlyph
+$closeBtn.Add_MouseEnter({
+  try {
+    $script:CloseGlyph.Foreground = $titleBrush
+    $script:CloseBtn.BorderBrush = $borderBrush
+  } catch { }
+})
+$closeBtn.Add_MouseLeave({
+  try {
+    $script:CloseGlyph.Foreground = $mutedBrush
+    $script:CloseBtn.BorderBrush = [System.Windows.Media.Brushes]::Transparent
+  } catch { }
+})
+$closeBtn.Add_MouseLeftButtonDown({ $_.Handled = $true })
+$closeBtn.Add_MouseLeftButtonUp({
+  try {
+    $_.Handled = $true
+    $script:DismissedIds = @($script:LastGoodRows | ForEach-Object { [string]$_.id })
+    $script:Dismissed = $true
+    Hide-Widget
+    Write-Log ('dismissed until a new task appears (remembered ' + $script:DismissedIds.Count + ' ids)')
+  } catch {
+    Write-Log ('dismiss failed: ' + $_.Exception.Message)
+  }
+})
+
 $headerRight = New-Object System.Windows.Controls.StackPanel
 $headerRight.Orientation = [System.Windows.Controls.Orientation]::Horizontal
 $headerRight.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
 $headerRight.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
 [void]$headerRight.Children.Add($jumpPill)
+[void]$headerRight.Children.Add($closeBtn)
 [System.Windows.Controls.Grid]::SetColumn($headerRight, 1)
 $header.Children.Add($headerRight) | Out-Null
 $root.Children.Add($header) | Out-Null
@@ -984,6 +1035,21 @@ function Update-Widget {
 
   $script:EmptySince = [DateTime]::UtcNow
   Invoke-AutoJump -Rows $rows
+
+  if ($script:Dismissed) {
+    $newTask = $false
+    foreach ($row in $rows) {
+      if (-not ($script:DismissedIds -contains [string]$row.id)) { $newTask = $true; break }
+    }
+    if ($newTask) {
+      $script:Dismissed = $false
+      Write-Log 'dismiss cleared: a new task appeared'
+    } else {
+      if ($window.IsVisible) { Hide-Widget }
+      return
+    }
+  }
+
   $now = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
   $display = Get-DisplayRows $rows
 
