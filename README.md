@@ -46,10 +46,34 @@ Agent Task Monitor 是 Windows 上的一块小卡片，固定在桌面右上角�
 
 1. 获取 `Agent Task Monitor.exe`（仓库根目录，或 Releases 附件）
 2. 双击运行 —— 卡片出现在桌面右上角
-3. 想让它开机自启：把 exe 的快捷方式放进 `shell:startup`
+3. 想让它开机自启：见下一节「开机自启」
 
 exe 只是**启动器**：每次运行会把内置的 `app\widget.ps1` 同步到
 `%LOCALAPPDATA%\DshTaskWidget\app\widget.ps1`，再以隐藏窗口启动卡片。
+
+## 开机自启
+
+```bat
+powershell -ExecutionPolicy Bypass -File autostart.ps1
+```
+
+会在当前用户的启动文件夹里放一个快捷方式（不需要管理员，也不写注册表）：
+
+```
+%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Agent Task Monitor.lnk
+```
+
+取消自启：
+
+```bat
+powershell -ExecutionPolicy Bypass -File autostart.ps1 -Remove
+```
+
+说明：
+
+- 登录后启动器会先清掉「已暂停自动拉起」的标记，再隐藏窗口起卡片；
+- 卡片是单实例的，DSH 侧自动拉起和开机自启同时触发也只会有一张；
+- 没有数据源时卡片 20 秒后自动隐藏、托盘图标保留，DSH 一启动就会重新出现。
 
 ### 方式二：从源码构建
 
@@ -176,6 +200,7 @@ dsh-task-widget/
 | `build.cmd` | 重新打包 exe |
 | `make-icon.ps1` | 生成黑白配色多尺寸 `app.ico` |
 | `launch.vbs` | 备选启动器（不依赖 exe，直接起 PowerShell） |
+| `autostart.ps1` | 设置 / 取消登录自启（往 Startup 放快捷方式） |
 | `stop.cmd` | 关闭卡片并暂停自动拉起 |
 | `app.ico` / `icon-256.png` | 应用图标 / 图标预览 |
 | `preview.png` | 卡片效果图 |
@@ -219,6 +244,7 @@ powershell -STA -ExecutionPolicy Bypass -File app\widget.ps1 ^
   - 卡片抬到前台改为带重试的实现，隐藏窗口也能拉起
   - 头部重排：标题单独一行、计数缩为副标题，卡片加宽到 376，长任务名不再截断
   - 仓库加入 `plugin/dsh-task-widget/`，插件与卡片一起分发
+  - 新增 `autostart.ps1`：一条命令设置 / 取消开机自启（启动文件夹快捷方式）
 - **v1.2.0**
   - 托盘图标与控制菜单（显示/隐藏/退出），不再占任务栏、不进 Alt+Tab
   - 拖动不抖动、计时实时刷新、超过 5 行折叠、双击行激活 DSH
