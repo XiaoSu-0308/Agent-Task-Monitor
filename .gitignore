@@ -1,0 +1,23 @@
+# 构建 / 本地临时产物
+dist/
+obj/
+bin/
+*.tmp
+*.user
+
+# 运行时数据（由卡片或宿主程序生成，不应入库）
+state.json
+config.json
+widget.log
+*.log
+
+# 自检输出
+*.2.png
+probe-*.png
+
+# OS 杂项
+.DS_Store
+Thumbs.db
+
+# 本机上传辅助脚本（含本地代理端口，不入库）
+/upload.sh
