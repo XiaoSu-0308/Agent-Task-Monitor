@@ -1,16 +1,6 @@
 # Agent Task Monitor
 
 > 一个常驻桌面的极简任务状态卡片：谁在跑、跑到哪一步、跑了多久，一眼看完。
->
-> A minimal always-on-top desktop widget that shows running / finished tasks at a glance.
-
-![preview](preview.png)
-
-<p>
-  <img src="icon-256.png" width="72" alt="icon">
-</p>
-
----
 
 ## 它是什么
 
