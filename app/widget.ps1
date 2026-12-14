@@ -51,8 +51,43 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 namespace DshTaskWidget {
+  public static class Shell {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+  }
+
+  [ComImport, Guid("56FDF342-FD6D-11d0-958A-006097C9A090"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  public interface ITaskbarList {
+    void HrInit();
+    void AddTab(IntPtr hwnd);
+    void DeleteTab(IntPtr hwnd);
+    void ActivateTab(IntPtr hwnd);
+    void SetActiveAlt(IntPtr hwnd);
+  }
+
+  public static class Taskbar {
+    static ITaskbarList list;
+    public static void Ensure() {
+      if (list != null) return;
+      Type t = Type.GetTypeFromCLSID(new Guid("56FDF344-FD6D-11d0-958A-006097C9A090"));
+      list = (ITaskbarList)Activator.CreateInstance(t);
+      list.HrInit();
+    }
+    public static void AddTab(IntPtr hwnd) { Ensure(); list.AddTab(hwnd); }
+    public static void DeleteTab(IntPtr hwnd) { try { Ensure(); list.DeleteTab(hwnd); } catch {} }
+  }
+
   public static class Win {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr h, int i);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] static extern IntPtr SetWindowLongPtr(IntPtr h, int i, IntPtr v);
+
+    public static void MakeToolWindow(IntPtr h) {
+      try {
+        IntPtr style = GetWindowLongPtr(h, -20);  // GWL_EXSTYLE
+        SetWindowLongPtr(h, -20, (IntPtr)(style.ToInt64() | 0x80L));  // WS_EX_TOOLWINDOW
+      } catch {}
+    }
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lp);
     delegate bool EnumProc(IntPtr h, IntPtr lp);
@@ -289,12 +324,34 @@ function Resolve-Theme {
 }
 
 # --- window -----------------------------------------------------------------
+function New-WindowIcon {
+  $visual = New-Object System.Windows.Media.DrawingVisual
+  $dc = $visual.RenderOpen()
+  $edge = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(0xD4, 0xD4, 0xD4))
+  $rect = New-Object System.Windows.Rect 2, 2, 60, 60
+  $dc.DrawRoundedRectangle([System.Windows.Media.Brushes]::White, (New-Object System.Windows.Media.Pen $edge, 1), $rect, 14, 14)
+  $pen = New-Object System.Windows.Media.Pen ([System.Windows.Media.Brushes]::Black), 7
+  $pen.StartLineCap = [System.Windows.Media.PenLineCap]::Round
+  $pen.EndLineCap = [System.Windows.Media.PenLineCap]::Round
+  $pen.LineJoin = [System.Windows.Media.PenLineJoin]::Round
+  $dc.DrawLine($pen, (New-Object System.Windows.Point 19, 34), (New-Object System.Windows.Point 28, 44))
+  $dc.DrawLine($pen, (New-Object System.Windows.Point 28, 44), (New-Object System.Windows.Point 46, 22))
+  $dc.Close()
+  $bmp = New-Object System.Windows.Media.Imaging.RenderTargetBitmap 64, 64, 96, 96, ([System.Windows.Media.PixelFormats]::Pbgra32)
+  $bmp.Render($visual)
+  $bmp.Freeze()
+  return $bmp
+}
+
+try { [DshTaskWidget.Shell]::SetCurrentProcessExplicitAppUserModelID('XiaoSu.AgentTaskMonitor') | Out-Null } catch { }
+
 $window = New-Object System.Windows.Window
 $window.WindowStyle = [System.Windows.WindowStyle]::None
 $window.AllowsTransparency = $true
 $window.Background = [System.Windows.Media.Brushes]::Transparent
 $window.Topmost = $true
 $window.ShowInTaskbar = $false
+try { $window.Icon = New-WindowIcon } catch { }
 $window.Title = 'Agent Task Monitor'
 $window.ShowActivated = $false
 $window.ResizeMode = [System.Windows.ResizeMode]::NoResize
@@ -303,6 +360,111 @@ $window.SizeToContent = [System.Windows.SizeToContent]::Height
 $window.UseLayoutRounding = $true
 $window.Width = [double]$Config.width
 [System.Windows.Media.TextOptions]::SetTextFormattingMode($window, [System.Windows.Media.TextFormattingMode]::Display)
+
+$script:TabShown = $false
+$script:ToolStyled = $false
+$script:Tray = $null
+
+# --- tray icon (the reliable place to close / toggle the widget) -------------
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+function New-TrayIcon {
+  $root = Split-Path -Parent $PSScriptRoot
+  $candidate = Join-Path $root 'app.ico'
+  if (Test-Path -LiteralPath $candidate) {
+    try { return (New-Object System.Drawing.Icon $candidate) } catch { }
+  }
+  $bmp = New-Object System.Drawing.Bitmap 32, 32
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+  $g.Clear([System.Drawing.Color]::Transparent)
+  $bg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 247, 248, 250))
+  $g.FillEllipse($bg, 1, 1, 30, 30)
+  $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 32, 42, 60)), 3.4
+  $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+  $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+  $pts = @((New-Object System.Drawing.PointF 9, 17), (New-Object System.Drawing.PointF 14, 22), (New-Object System.Drawing.PointF 23, 10))
+  $g.DrawLines($pen, $pts)
+  $g.Dispose()
+  return [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+}
+
+function Toggle-Card {
+  if ($window.IsVisible) {
+    Hide-Widget
+  } else {
+    Show-Widget
+    $script:NeedLayout = $true
+    Update-Widget
+  }
+}
+
+function Quit-Widget {
+  Write-Log 'quit requested from tray'
+  try { Save-Position $window.Left $window.Top } catch { }
+  try { Set-Content -LiteralPath $DisabledPath -Value ('stopped at ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) -Encoding ASCII } catch { }
+  if ($null -ne $script:Tray) {
+    try { $script:Tray.Visible = $false; $script:Tray.Dispose() } catch { }
+    $script:Tray = $null
+  }
+  Stop-Self 'quit from tray'
+}
+
+function Ensure-Tray {
+  if ($null -ne $script:Tray) { return }
+  try {
+    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    $toggle = New-Object System.Windows.Forms.ToolStripMenuItem '显示 / 隐藏卡片'
+    $toggle.Add_Click({ Toggle-Card })
+    $quitItem = New-Object System.Windows.Forms.ToolStripMenuItem '退出小组件'
+    $quitItem.Add_Click({ Quit-Widget })
+    [void]$menu.Items.Add($toggle)
+    [void]$menu.Items.Add($quitItem)
+
+    $tray = New-Object System.Windows.Forms.NotifyIcon
+    $tray.Icon = New-TrayIcon
+    $tray.Text = 'Agent Task Monitor'
+    $tray.ContextMenuStrip = $menu
+    $tray.Visible = $true
+    $tray.Add_MouseClick({ param($s, $e) if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Toggle-Card } })
+    $script:Tray = $tray
+    Write-Log 'tray icon created'
+  } catch {
+    Write-Log ('tray icon failed: ' + $_.Exception.Message)
+  }
+}
+
+function Get-WidgetHandle {
+  try { return (New-Object System.Windows.Interop.WindowInteropHelper $window).Handle } catch { return [IntPtr]::Zero }
+}
+
+function Show-Widget {
+  if (-not $window.IsVisible) { $window.Show() }
+  Ensure-Tray
+  $h = Get-WidgetHandle
+  if ($h -eq [IntPtr]::Zero) { return }
+  if (-not $script:ToolStyled) {
+    # WS_EX_TOOLWINDOW: keeps the card out of Alt+Tab, then ITaskbarList forces a taskbar button back.
+    [DshTaskWidget.Win]::MakeToolWindow($h)
+    $script:ToolStyled = $true
+  }
+  if (-not $script:TabShown) {
+    try {
+      [DshTaskWidget.Taskbar]::AddTab($h)
+      $script:TabShown = $true
+    } catch { Write-Log ('taskbar add failed: ' + $_.Exception.Message) }
+  }
+}
+
+function Hide-Widget {
+  $h = Get-WidgetHandle
+  if ($script:TabShown -and $h -ne [IntPtr]::Zero) {
+    try { [DshTaskWidget.Taskbar]::DeleteTab($h) } catch { }
+    $script:TabShown = $false
+  }
+  if ($window.IsVisible) { $window.Hide() }
+}
 
 $card = New-Object System.Windows.Controls.Border
 $card.Background = $bgBrush
@@ -643,7 +805,7 @@ function Update-Widget {
   }
 
   if (-not $fresh -or $rows.Count -eq 0) {
-    if ($window.IsVisible) { $window.Hide() }
+    Hide-Widget
     if (-not $fresh) {
       if ($state -eq $null) {
         if (([DateTime]::UtcNow - $script:EmptySince).TotalMilliseconds -gt $script:ExitAfterMs) {
@@ -698,7 +860,7 @@ function Update-Widget {
 
   if (-not $window.IsVisible) {
     try {
-      $window.Show()
+      Show-Widget
     } catch {
       Stop-Self ('window can no longer be shown (' + $_.Exception.Message + '); exiting for respawn')
     }
@@ -766,7 +928,8 @@ if ($SelfTest) {
 }
 
 try {
-  $window.Show()
+  Show-Widget
+  Ensure-Tray
   Update-Widget
   [System.Windows.Threading.Dispatcher]::Run()
 } finally {
